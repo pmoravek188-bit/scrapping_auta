@@ -4,6 +4,10 @@ concurrency:
   group: scrape
   cancel-in-progress: false
 
+permissions:
+  contents: read
+  actions: read
+
 on:
   schedule:
     # Three times a day: 05:00, 11:00, 17:00 UTC (07:00/13:00/19:00 Prague
@@ -38,9 +42,26 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
         run: |
+          # The real schedule is a workflow_dispatch fired by Supabase pg_cron
+          # (supabase/migrations/20261203000000_scrape_cron_dispatch.sql),
+          # because GitHub's own `schedule:` often starts hours late or not at
+          # all. `schedule:` above is only a fallback: skip it when another
+          # run already started within the last 4 hours.
+          RECENT=""
+          if [ "$EVENT" = "schedule" ]; then
+            SINCE=$(date -u -d '4 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+            RECENT=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow scrape.yml --limit 10 \
+              --json databaseId,createdAt,conclusion \
+              --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID and .createdAt > \"$SINCE\" and .conclusion != \"cancelled\")] | length" || echo "")
+          fi
           if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
             echo "::warning::SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY not set — skipping scrape run. See README for setup."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$RECENT" ] && [ "$RECENT" != "0" ]; then
+            echo "Scheduled fallback: a scrape already ran in the last 4 hours — skipping."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
